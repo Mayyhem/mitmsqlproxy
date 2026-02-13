@@ -5,10 +5,15 @@
 # Author:
 #   Marcin Ochab d3Fr4gM3ntaT0r
 #
-# inspired by: 
+# inspired by:
 #   https://gist.github.com/thinkst/db909e3a41c5cb07d43f
 #   impacket mssqlclient.py
 #   https://github.com/rapid7/metasploit-framework/blob/master/modules/auxiliary/server/capture/mssql.rb
+#
+# TDS 8.0 Support:
+#   Supports both TDS 7.x (PRELOGIN encryption negotiation) and
+#   TDS 8.0 (Force Strict Encryption - immediate TLS from connection start)
+#   TDS 8.0 introduced in SQL Server 2022 requires mandatory encryption
 #
 
 TDS_RESPONSE          = 4
@@ -18,6 +23,7 @@ TDS_PRELOGIN_OPTION_ENCRYPTION_TOKEN = 0x01
 TDS_PRELOGIN_OPTION_TERMINATOR_TOKEN = 0xff
 
 TLS_PACKET_SIZE = 16*1024-1
+TLS_HANDSHAKE = 0x16  # TLS record type for handshake (TDS 8.0 detection)
 
 RED = "\33[91m"
 BLUE = "\33[94m"
@@ -38,6 +44,7 @@ import logging
 import argparse
 import re
 import socket
+import select
 from random import SystemRandom, randint
 
 from impacket import ntlm
@@ -98,6 +105,8 @@ class MSSQLServerProtocol(protocol.Protocol):
         self.client = None
         self.before_prelogin = True
         self.tls_enabled = False
+        self.tds8_mode = False  # TDS 8.0 Force Strict Encryption
+        self.first_packet = True
         self.key_pair = None
         self.cert = None
         self.client_encryption_req = None
@@ -117,20 +126,17 @@ class MSSQLServerProtocol(protocol.Protocol):
             self.ctx.use_privatekey(Config.key_pair)
             self.ctx.use_certificate(Config.cert)
         self.ctx.set_cipher_list('ALL:@SECLEVEL=0'.encode('utf-8'))
+        # Set ALPN for TDS 8.0 support
+        try:
+            self.ctx.set_alpn_protos([b'tds/8.0'])
+        except AttributeError:
+            pass  # pyOpenSSL version doesn't support ALPN
         self.tls = SSL.Connection(self.ctx,None)
         self.tls.set_accept_state()
 
-        factory = protocol.ClientFactory()
-        factory.server = self
-
-        if Config.loop:
-            factory.protocol = LoopClientProtocol
-            reactor.connectTCP(Config.clientLoopAddr, Config.clientLoopPort, factory)
-        elif Config.serverAddr == LOCAL_SERVER:
-            pass 
-        else:
-            factory.protocol = MSSQLClientProtocol
-            reactor.connectTCP(Config.serverAddr, Config.serverPort, factory)
+        # Don't create backend connection yet - wait to detect protocol first
+        # This will be created in dataReceived() after TDS version is detected
+        self.backend_connected = False
 
     def gen_cert(self):
             LOG.info("client side: generating temporary TLS certificate")
@@ -234,28 +240,96 @@ class MSSQLServerProtocol(protocol.Protocol):
 
     # Client => Proxy
     def dataReceived(self, data):
-        if self.tls_enabled:
-            # print("Client says before SSL :", "".join("{:02x}".format(c) for c in data[8:])) 
-            if self.tls.get_finished() == None:
-                self.tls.bio_write(data[8:])
-                try:
-                    self.tls.do_handshake()
-                except SSL.WantReadError:
-                    pass
-                data2 = self.tls.bio_read(TLS_PACKET_SIZE)
-                handshake_resp = tds.TDSPacket()
-                handshake_resp['Type'] = tds.TDS_PRE_LOGIN
-                handshake_resp['Data'] = data2
-                self.transport.write(handshake_resp.getData())
-                return
+        # Detect TDS 8.0 (Force Strict Encryption) - starts with TLS handshake
+        if self.first_packet and len(data) > 0:
+            self.first_packet = False
+            if data[0] == TLS_HANDSHAKE:
+                # TDS 8.0 - immediate TLS encryption, no PRELOGIN negotiation
+                LOG.warning("%sDetected TDS 8.0 connection (Force Strict Encryption)%s", CYAN, END)
+                LOG.info("client side: TLS mandatory from connection start")
+                self.tds8_mode = True
+                self.tls_enabled = True
+                self.before_prelogin = False
+
+                # Create backend connection - bypass loop for TDS 8.0 if server supports it
+                if not self.backend_connected:
+                    factory = protocol.ClientFactory()
+                    factory.server = self
+                    if Config.serverSupportsTDS8 and Config.serverAddr != LOCAL_SERVER:
+                        LOG.debug("client side: TDS 8.0 detected, connecting directly to backend (bypassing loop)")
+                        factory.protocol = MSSQLClientProtocol
+                        reactor.connectTCP(Config.serverAddr, Config.serverPort, factory)
+                    elif Config.loop:
+                        factory.protocol = LoopClientProtocol
+                        reactor.connectTCP(Config.clientLoopAddr, Config.clientLoopPort, factory)
+                    elif Config.serverAddr != LOCAL_SERVER:
+                        factory.protocol = MSSQLClientProtocol
+                        reactor.connectTCP(Config.serverAddr, Config.serverPort, factory)
+                    self.backend_connected = True
             else:
-                self.tls.bio_write(data)
-                data=b''
-                while True:
+                LOG.info("Detected TDS 7.x connection (PRELOGIN negotiation)")
+
+                # Create backend connection for TDS 7.x
+                if not self.backend_connected:
+                    factory = protocol.ClientFactory()
+                    factory.server = self
+                    if Config.loop:
+                        factory.protocol = LoopClientProtocol
+                        reactor.connectTCP(Config.clientLoopAddr, Config.clientLoopPort, factory)
+                    elif Config.serverAddr != LOCAL_SERVER:
+                        factory.protocol = MSSQLClientProtocol
+                        reactor.connectTCP(Config.serverAddr, Config.serverPort, factory)
+                    self.backend_connected = True
+
+        if self.tls_enabled:
+            # Handle TDS 8.0 (raw TLS) vs TDS 7.x (TLS wrapped in TDS packets)
+            if self.tds8_mode:
+                # TDS 8.0: Direct TLS, no TDS wrapping during handshake
+                if self.tls.get_finished() == None:
+                    self.tls.bio_write(data)
                     try:
-                        data=data+self.tls.read(TLS_PACKET_SIZE)
+                        self.tls.do_handshake()
                     except SSL.WantReadError:
-                        break  
+                        pass
+                    data2 = self.tls.bio_read(TLS_PACKET_SIZE)
+                    self.transport.write(data2)
+                    return
+                else:
+                    # After handshake, decrypt TDS packets
+                    self.tls.bio_write(data)
+                    data=b''
+                    while True:
+                        try:
+                            data=data+self.tls.read(TLS_PACKET_SIZE)
+                        except SSL.WantReadError:
+                            break
+            else:
+                # TDS 7.x: TLS wrapped in TDS packets
+                # print("Client says before SSL :", "".join("{:02x}".format(c) for c in data[8:]))
+                if self.tls.get_finished() == None:
+                    self.tls.bio_write(data[8:])
+                    try:
+                        self.tls.do_handshake()
+                    except SSL.WantReadError:
+                        pass
+                    data2 = self.tls.bio_read(TLS_PACKET_SIZE)
+                    handshake_resp = tds.TDSPacket()
+                    handshake_resp['Type'] = tds.TDS_PRE_LOGIN
+                    handshake_resp['Data'] = data2
+                    self.transport.write(handshake_resp.getData())
+                    return
+                else:
+                    self.tls.bio_write(data)
+                    data=b''
+                    while True:
+                        try:
+                            data=data+self.tls.read(TLS_PACKET_SIZE)
+                        except SSL.WantReadError:
+                            break
+
+        # Check if we have data before trying to parse it as TDS packet
+        if not data or len(data) == 0:
+            return
 
         packet = tds.TDSPacket(data)
         LOG.debug("TDS packet: %s",vars(packet))
@@ -423,20 +497,39 @@ class MSSQLServerProtocol(protocol.Protocol):
             LOG.debug("TDS Response NTLMSSP_CHALLENGE: %s",challengeMessage['challenge'])
 
         if self.tls_enabled:
-            while True:
-                try:
-                    self.tls.sendall(data[:packet.fields['Length']])
-                    LOG.debug("rewriting to client side: %s",data[:packet.fields['Length']])
-                except SSL.WantReadError:
-                    pass
-                try:
-                    self.transport.write(self.tls.bio_read(TLS_PACKET_SIZE))
-                except SSL.WantReadError:
-                    pass
-                if len(data) == packet.fields['Length']:
-                    break
-                data=data[packet.fields['Length']:]
-                packet = tds.TDSPacket(data)
+            if self.tds8_mode:
+                # TDS 8.0: Send encrypted data directly (no TDS wrapping)
+                while True:
+                    try:
+                        self.tls.sendall(data[:packet.fields['Length']])
+                        LOG.debug("rewriting to client side (TDS 8.0): %s",data[:packet.fields['Length']])
+                    except SSL.WantReadError:
+                        pass
+                    try:
+                        encrypted_data = self.tls.bio_read(TLS_PACKET_SIZE)
+                        self.transport.write(encrypted_data)
+                    except SSL.WantReadError:
+                        pass
+                    if len(data) == packet.fields['Length']:
+                        break
+                    data=data[packet.fields['Length']:]
+                    packet = tds.TDSPacket(data)
+            else:
+                # TDS 7.x: Wrap encrypted data in TDS packets
+                while True:
+                    try:
+                        self.tls.sendall(data[:packet.fields['Length']])
+                        LOG.debug("rewriting to client side: %s",data[:packet.fields['Length']])
+                    except SSL.WantReadError:
+                        pass
+                    try:
+                        self.transport.write(self.tls.bio_read(TLS_PACKET_SIZE))
+                    except SSL.WantReadError:
+                        pass
+                    if len(data) == packet.fields['Length']:
+                        break
+                    data=data[packet.fields['Length']:]
+                    packet = tds.TDSPacket(data)
             return
         else:
             LOG.debug("TDS Response packet recv: %s",vars(packet))
@@ -445,13 +538,13 @@ class MSSQLServerProtocol(protocol.Protocol):
                 LOG.debug("TDS Response Prelogin packet recv")
                 preloginResponse = TDSPreLogin(data)
 
-                if self.client_encryption_req == tds.TDS_ENCRYPT_ON or self.client_encryption_req == tds.TDS_ENCRYPT_REQ: 
+                if self.client_encryption_req == tds.TDS_ENCRYPT_ON or self.client_encryption_req == tds.TDS_ENCRYPT_REQ:
                     preloginResponse.setEncryptionOption(tds.TDS_ENCRYPT_ON)
                     data = preloginResponse.data
                     LOG.info("client side: enabling TLS ")
                     self.tls_enabled = True
 
-                if self.client_encryption_req == tds.TDS_ENCRYPT_OFF or self.client_encryption_req == tds.TDS_ENCRYPT_NOT_SUP: 
+                if self.client_encryption_req == tds.TDS_ENCRYPT_OFF or self.client_encryption_req == tds.TDS_ENCRYPT_NOT_SUP:
                     preloginResponse.setEncryptionOption(tds.TDS_ENCRYPT_NOT_SUP)
                     data = preloginResponse.data
             self.transport.write(data)
@@ -461,47 +554,111 @@ class MSSQLClientProtocol(protocol.Protocol):
     def __init__(self):
         self.ctx = SSL.Context(SSL.TLS_METHOD)
         self.ctx.set_cipher_list('ALL:@SECLEVEL=0'.encode('utf-8'))
+        # Set ALPN for TDS 8.0 support
+        try:
+            self.ctx.set_alpn_protos([b'tds/8.0'])
+        except AttributeError:
+            pass  # pyOpenSSL version doesn't support ALPN
         self.tls = SSL.Connection(self.ctx,None)
         self.tls.set_connect_state()
         self.tls_enabled = False
         self.tls_finished = False
+        self.tds8_mode = False
         self.tdsLoginCache = None
 
     def connectionMade(self):
         self.factory.server.client = self
-        self.write(self.factory.server.buffer)
-        self.factory.server.buffer = ''
+
+        # Check if we need to use TDS 8.0 mode (both client and server support it)
+        # factory.server could be MSSQLServerProtocol (direct) or LoopServerProtocol (via loop)
+        server_tds8_mode = False
+        if hasattr(self.factory.server, 'tds8_mode'):
+            server_tds8_mode = self.factory.server.tds8_mode
+
+        if server_tds8_mode and Config.serverSupportsTDS8:
+            LOG.debug("server side: Initiating TDS 8.0 connection to backend")
+            self.tds8_mode = True
+            self.tls_enabled = True
+            # For TDS 8.0, initiate TLS handshake immediately
+            try:
+                self.tls.do_handshake()
+            except SSL.WantReadError:
+                pass
+            # Send TLS ClientHello to server
+            data2 = self.tls.bio_read(TLS_PACKET_SIZE)
+            self.transport.write(data2)
+            # Buffer the data to send after TLS handshake completes
+            if hasattr(self.factory.server, 'buffer') and self.factory.server.buffer:
+                self.tdsLoginCache = self.factory.server.buffer
+                self.factory.server.buffer = ''
+        else:
+            # TDS 7.x or server doesn't support TDS 8.0
+            if hasattr(self.factory.server, 'buffer'):
+                self.write(self.factory.server.buffer)
+                self.factory.server.buffer = ''
 
     # Server => Proxy
     def dataReceived(self, data):
+        # Inherit TDS 8.0 mode from server protocol
+        if hasattr(self.factory.server, 'tds8_mode'):
+            self.tds8_mode = self.factory.server.tds8_mode
+
         if self.tls_enabled:
-            if self.tls_finished == False:
-                LOG.debug("server side: TLS handshake receive")
-                self.tls.bio_write(data[8:])
-                try:
-                   self.tls.do_handshake()
-                except SSL.WantReadError:
-                    LOG.debug("server side: TLS continue sending handshake")
-                    data2 = self.tls.bio_read(TLS_PACKET_SIZE)
-                    handshake_req = tds.TDSPacket()
-                    handshake_req['Type'] = tds.TDS_PRE_LOGIN
-                    handshake_req['Data'] = data2
-                    self.transport.write(handshake_req.getData())
-                    return
-                self.tls_finished = True
-                LOG.debug("server side: TLS handshake finished")
-                if self.tdsLoginCache != None:
-                    LOG.debug("sending cached TDSLogin from client to server")
-                    self.write(self.tdsLoginCache)
-                return
-            else:
-                self.tls.bio_write(data)
-                data=b''
-                while True:
+            if self.tds8_mode:
+                # TDS 8.0: Direct TLS, no TDS packet wrapping
+                if self.tls_finished == False:
+                    LOG.debug("server side: TLS handshake receive (TDS 8.0)")
+                    self.tls.bio_write(data)
                     try:
-                        data=data+self.tls.read(TLS_PACKET_SIZE)
+                       self.tls.do_handshake()
                     except SSL.WantReadError:
-                        break
+                        LOG.debug("server side: TLS continue sending handshake (TDS 8.0)")
+                        data2 = self.tls.bio_read(TLS_PACKET_SIZE)
+                        self.transport.write(data2)
+                        return
+                    self.tls_finished = True
+                    LOG.debug("server side: TLS handshake finished (TDS 8.0)")
+                    if self.tdsLoginCache != None:
+                        LOG.debug("sending cached TDSLogin from client to server")
+                        self.write(self.tdsLoginCache)
+                    return
+                else:
+                    self.tls.bio_write(data)
+                    data=b''
+                    while True:
+                        try:
+                            data=data+self.tls.read(TLS_PACKET_SIZE)
+                        except SSL.WantReadError:
+                            break
+            else:
+                # TDS 7.x: TLS wrapped in TDS packets
+                if self.tls_finished == False:
+                    LOG.debug("server side: TLS handshake receive")
+                    self.tls.bio_write(data[8:])
+                    try:
+                       self.tls.do_handshake()
+                    except SSL.WantReadError:
+                        LOG.debug("server side: TLS continue sending handshake")
+                        data2 = self.tls.bio_read(TLS_PACKET_SIZE)
+                        handshake_req = tds.TDSPacket()
+                        handshake_req['Type'] = tds.TDS_PRE_LOGIN
+                        handshake_req['Data'] = data2
+                        self.transport.write(handshake_req.getData())
+                        return
+                    self.tls_finished = True
+                    LOG.debug("server side: TLS handshake finished")
+                    if self.tdsLoginCache != None:
+                        LOG.debug("sending cached TDSLogin from client to server")
+                        self.write(self.tdsLoginCache)
+                    return
+                else:
+                    self.tls.bio_write(data)
+                    data=b''
+                    while True:
+                        try:
+                            data=data+self.tls.read(TLS_PACKET_SIZE)
+                        except SSL.WantReadError:
+                            break
 
         packet = tds.TDSPacket(data)
 #        if packet.fields['Type'] ==  TDS_RESPONSE and packet.fields['SPID'] == 0:
@@ -509,7 +666,7 @@ class MSSQLClientProtocol(protocol.Protocol):
             preloginResponse = TDSPreLogin(data)
 
             if (preloginResponse.getEncryptionOption() == tds.TDS_ENCRYPT_ON or preloginResponse.getEncryptionOption() == tds.TDS_ENCRYPT_REQ) and Config.serverRequiresEncryption:
-                LOG.info("server side: TLS required - enabling") 
+                LOG.info("server side: TLS required - enabling")
                 self.tls_enabled = True
                 try:
                    self.tls.do_handshake()
@@ -534,20 +691,39 @@ class MSSQLClientProtocol(protocol.Protocol):
                     return
                 else:
                     packet = tds.TDSPacket(data)
-                    while True:
-                        try:
-                            self.tls.sendall(data[:packet.fields['Length']])
-                            LOG.debug("rewriting to server side: %s",data[:packet.fields['Length']])
-                        except SSL.WantReadError:
-                            pass
-                        try:
-                            self.transport.write(self.tls.bio_read(TLS_PACKET_SIZE))
-                        except SSL.WantReadError:
-                            pass
-                        if len(data) == packet.fields['Length']:
-                            break
-                        data=data[packet.fields['Length']:]
-                        packet = tds.TDSPacket(data)
+                    if self.tds8_mode:
+                        # TDS 8.0: Send encrypted data directly
+                        while True:
+                            try:
+                                self.tls.sendall(data[:packet.fields['Length']])
+                                LOG.debug("rewriting to server side (TDS 8.0): %s",data[:packet.fields['Length']])
+                            except SSL.WantReadError:
+                                pass
+                            try:
+                                encrypted_data = self.tls.bio_read(TLS_PACKET_SIZE)
+                                self.transport.write(encrypted_data)
+                            except SSL.WantReadError:
+                                pass
+                            if len(data) == packet.fields['Length']:
+                                break
+                            data=data[packet.fields['Length']:]
+                            packet = tds.TDSPacket(data)
+                    else:
+                        # TDS 7.x: Wrap encrypted data in TDS packets
+                        while True:
+                            try:
+                                self.tls.sendall(data[:packet.fields['Length']])
+                                LOG.debug("rewriting to server side: %s",data[:packet.fields['Length']])
+                            except SSL.WantReadError:
+                                pass
+                            try:
+                                self.transport.write(self.tls.bio_read(TLS_PACKET_SIZE))
+                            except SSL.WantReadError:
+                                pass
+                            if len(data) == packet.fields['Length']:
+                                break
+                            data=data[packet.fields['Length']:]
+                            packet = tds.TDSPacket(data)
                     return
             else:
                 LOG.debug("rewriting to server side: %s",data)
@@ -603,6 +779,7 @@ class Config:
     key_pair = None
     cert = None
     serverRequiresEncryption = False
+    serverSupportsTDS8 = False  # TDS 8.0 Force Strict Encryption
     findQuery = None
     findQueryRe = None
     logFile = None
@@ -713,16 +890,84 @@ def getArgs():
 
 def getServerEncryption():
     try:
-        ms_sql = tds.MSSQL(Config.serverAddr, Config.serverPort)
-        ms_sql.connect()
-        resp=ms_sql.preLogin()
-        if resp['Encryption'] == tds.TDS_ENCRYPT_REQ:
-            LOG.info("Server requires encryption!")
-            Config.serverRequiresEncryption=True
-        else:
-            LOG.info("Server DOES NOT require encryption!")
-        ms_sql.disconnect()
-    except socket.error as msg:
+        # First, test if server supports TDS 8.0 by attempting raw TLS connection
+        LOG.debug("Testing for TDS 8.0 support...")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2)  # Shorter timeout for TDS 8.0 test
+        try:
+            sock.connect((Config.serverAddr, Config.serverPort))
+        except socket.error as msg:
+            LOG.error("Cannot connect to SQL server: %s",msg)
+            sys.exit(1)
+
+        # Send TLS ClientHello and see if server responds with ServerHello
+        tds8_detected = False
+        try:
+            # Set socket to non-blocking for SSL operations
+            sock.setblocking(False)
+            ctx = SSL.Context(SSL.TLS_METHOD)
+            ctx.set_cipher_list('ALL:@SECLEVEL=0'.encode('utf-8'))
+            # CRITICAL: Set ALPN protocol for TDS 8.0
+            try:
+                ctx.set_alpn_protos([b'tds/8.0'])
+            except AttributeError:
+                LOG.debug("pyOpenSSL version doesn't support ALPN, continuing without it")
+            tls_test = SSL.Connection(ctx, sock)
+            tls_test.set_connect_state()
+
+            # Try TLS handshake with timeout
+            start_time = time.time()
+            timeout = 2.0
+            while True:
+                try:
+                    tls_test.do_handshake()
+                    # If we get here, server accepted TLS immediately (TDS 8.0)
+                    LOG.info("%sServer supports TDS 8.0 (Force Strict Encryption)!%s", GREEN, END)
+                    Config.serverSupportsTDS8 = True
+                    Config.serverRequiresEncryption = True
+                    tds8_detected = True
+                    try:
+                        tls_test.shutdown()
+                    except:
+                        pass
+                    sock.close()
+                    return
+                except SSL.WantReadError:
+                    # Wait for socket to be readable
+                    ready = select.select([sock], [], [], timeout - (time.time() - start_time))
+                    if not ready[0] or time.time() - start_time > timeout:
+                        raise socket.timeout("TLS handshake timeout")
+                except SSL.WantWriteError:
+                    # Wait for socket to be writable
+                    ready = select.select([], [sock], [], timeout - (time.time() - start_time))
+                    if not ready[1] or time.time() - start_time > timeout:
+                        raise socket.timeout("TLS handshake timeout")
+        except (socket.timeout, Exception) as e:
+            # Server rejected immediate TLS or timeout, try TDS 7.x PRELOGIN
+            LOG.debug("TDS 8.0 not detected, trying TDS 7.x: %s", str(e))
+            try:
+                sock.close()
+            except:
+                pass
+
+        # Test TDS 7.x PRELOGIN
+        if not tds8_detected:
+            LOG.debug("Testing for TDS 7.x PRELOGIN...")
+            ms_sql = tds.MSSQL(Config.serverAddr, Config.serverPort)
+            ms_sql.connect()
+            resp=ms_sql.preLogin()
+            if resp['Encryption'] == tds.TDS_ENCRYPT_REQ:
+                LOG.info("%sServer requires TDS 7.x encryption!%s", GREEN, END)
+                Config.serverRequiresEncryption=True
+            elif resp['Encryption'] == tds.TDS_ENCRYPT_STRICT:
+                # Server returned ENCRYPT_STRICT in PRELOGIN - it's actually TDS 8.0
+                LOG.info("%sServer requires TDS 8.0 (ENCRYPT_STRICT in PRELOGIN)!%s", GREEN, END)
+                Config.serverSupportsTDS8 = True
+                Config.serverRequiresEncryption = True
+            else:
+                LOG.info("%sServer DOES NOT require encryption!%s", YELLOW, END)
+            ms_sql.disconnect()
+    except Exception as msg:
         LOG.error("Test connection to the SQL server error: %s",msg)
         sys.exit(1)
 
@@ -746,10 +991,17 @@ def main():
         getServerEncryption()
 
     if Config.loop:
-        LOG.warning("Starting loop decrypted connection for proxy or sniffer on loopback interface\n[ client->0.0.0:%s-(decryption)->%s:%s->%s:%s-(%s)->%s:%s ]",Config.listenPort,Config.clientLoopAddr,Config.clientLoopPort,Config.serverLoopAddr,Config.serverLoopPort,("encryption" if Config.serverRequiresEncryption else f"{CROSSED}encryption{NOT_CROSSED}-downgreaded"),Config.serverAddr,Config.serverPort)
+        tds_version = "TDS 8.0" if Config.serverSupportsTDS8 else "TDS 7.x"
+        LOG.warning("Starting loop decrypted connection for proxy or sniffer on loopback interface")
+        LOG.warning("[ client->0.0.0:%s-(decryption)->%s:%s->%s:%s-(%s %s)->%s:%s ]",
+                   Config.listenPort,Config.clientLoopAddr,Config.clientLoopPort,
+                   Config.serverLoopAddr,Config.serverLoopPort,
+                   ("encryption" if Config.serverRequiresEncryption else f"{CROSSED}encryption{NOT_CROSSED}-downgreaded"),
+                   tds_version,Config.serverAddr,Config.serverPort)
         startLoop()
     startListener()
     LOG.warning("Waiting for connections on port %s...",Config.listenPort)
+    LOG.warning("Server Protocol: %s", "TDS 8.0 (Force Strict Encryption)" if Config.serverSupportsTDS8 else "TDS 7.x")
     reactor.run()
 
 
